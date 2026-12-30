@@ -15,6 +15,7 @@ Features:
 
 import argparse
 import csv
+import math
 import os
 import sys
 from collections import defaultdict
@@ -104,7 +105,8 @@ def get_eth_price() -> float:
 
 def get_block_range(w3: Web3, blocks: int) -> Tuple[int, int]:
     latest = w3.eth.block_number
-    start = max(0, latest - blocks + 1)
+    count = max(1, int(blocks))
+    start = max(0, latest - count + 1)
     return start, latest
 
 
@@ -131,10 +133,11 @@ def scan_blocks(
             continue
 
         for tx in block.transactions:
-            sender = checksum(w3, tx["from"])
+            raw_from = tx.get("from")
             receiver = tx.get("to")
-            if receiver is None:
+            if not raw_from or receiver is None:
                 continue
+            sender = checksum(w3, raw_from)
             receiver = checksum(w3, receiver)
 
             if sender == ZERO or receiver == ZERO:
@@ -194,15 +197,20 @@ def get_balances(w3: Web3, stats: Dict[str, WalletStats], price: float):
             pass
 
 
+def _safe_nonneg(value: float) -> float:
+    return value if math.isfinite(value) and value > 0 else 0.0
+
+
 def score_wallet(item: WalletStats):
     """Activity score (0-100) and Casino-like behavior heuristics (0-80)."""
-    tx_points = min(30, max(0.0, item.transactions) / 50)
-    cp_points = min(25, max(0.0, item.unique_counterparties) / 20)
+    tx_points = min(30.0, _safe_nonneg(float(item.transactions)) / 50)
+    cp_points = min(25.0, _safe_nonneg(float(item.unique_counterparties)) / 20)
     flow_points = min(
-        25,
-        max(0.0, item.inbound_volume_eth + item.outbound_volume_eth) / 10,
+        25.0,
+        _safe_nonneg(float(item.inbound_volume_eth)) / 10
+        + _safe_nonneg(float(item.outbound_volume_eth)) / 10,
     )
-    balance_points = min(20, max(0.0, item.balance_eth) / 10)
+    balance_points = min(20.0, _safe_nonneg(float(item.balance_eth)) / 10)
     item.activity_score = round(
         max(0.0, min(100.0, tx_points + cp_points + flow_points + balance_points)), 2
     )
@@ -322,7 +330,7 @@ def inspect_single_wallet(
                     for t in txs:
                         from_addr = t.get("from", "").lower()
                         to_addr = t.get("to", "").lower()
-                        val = float(w3.from_wei(int(t.get("value", 0)), "ether"))
+                        val = float(w3.from_wei(int(t.get("value") or 0), "ether"))
 
                         if to_addr == c_addr.lower():
                             inb += 1
@@ -406,24 +414,26 @@ def main():
     if rows:
         write_csv(args.out, rows)
 
-    print("\nTOP CANDIDATES")
-    print("-" * 120)
-    print(
-        f"{'Address':42} {'Balance':>14} {'Txns':>7} "
-        f"{'Activity':>9} {'Casino':>8}  Classification"
-    )
-    print("-" * 120)
-    for x in rows:
+        print("\nTOP CANDIDATES")
+        print("-" * 120)
         print(
-            f"{x.address:42} "
-            f"{x.balance_eth:10.4f} ETH "
-            f"{x.transactions:7d} "
-            f"{x.activity_score:9.1f} "
-            f"{x.casino_score:8.1f}  "
-            f"{x.classification}"
+            f"{'Address':42} {'Balance':>14} {'Txns':>7} "
+            f"{'Activity':>9} {'Casino':>8}  Classification"
         )
+        print("-" * 120)
+        for x in rows:
+            print(
+                f"{x.address:42} "
+                f"{x.balance_eth:10.4f} ETH "
+                f"{x.transactions:7d} "
+                f"{x.activity_score:9.1f} "
+                f"{x.casino_score:8.1f}  "
+                f"{x.classification}"
+            )
 
-    print(f"\nSaved: {args.out}")
+        print(f"\nSaved: {args.out}")
+    else:
+        print("\nNo candidates matched filters (CSV not written).")
 
 
 if __name__ == "__main__":

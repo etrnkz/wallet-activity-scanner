@@ -47,6 +47,24 @@ def test_bot_imports_without_network():
     assert "0xabc" in card
 
 
+def test_score_wallet_handles_nan_inf():
+    item = ws.WalletStats(address="0xnan", balance_eth=float("nan"), inbound_volume_eth=float("inf"))
+    ws.score_wallet(item)
+    assert item.activity_score == 0.0
+    assert item.casino_score == 0.0
+
+
+def test_get_block_range_clamps_non_positive():
+    class FakeEth:
+        block_number = 500
+
+    class FakeW3:
+        eth = FakeEth()
+
+    assert ws.get_block_range(FakeW3(), 0) == (500, 500)
+    assert ws.get_block_range(FakeW3(), -10) == (500, 500)
+
+
 def test_write_csv(tmp_path):
     out = tmp_path / "wallets.csv"
     row = ws.WalletStats(address="0x123", balance_eth=1.5, transactions=10)

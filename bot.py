@@ -14,7 +14,6 @@ Commands:
     /untrack <addr>     - Remove wallet from watchlist
     /watchlist          - View your tracked wallets & balances
     /gas, /price        - Live Ethereum network stats and gas
-    /settings           - Configure alerts & notifications
 """
 
 import asyncio
@@ -34,6 +33,7 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
+from web3 import Web3
 from dotenv import load_dotenv
 from telegram import (
     InlineKeyboardButton,
@@ -108,6 +108,7 @@ def format_wallet_card(stats: WalletStats, price: float) -> str:
     """Format single wallet inspection card in HTML."""
     badge = "🟢" if stats.casino_score < 45 else ("🟡" if stats.casino_score < 70 else "🔴")
     addr_type = "Contract 📜" if stats.is_contract else "EOA (User Wallet) 👤"
+    safe_reasons = html.escape(stats.reasons)
 
     lines = [
         f"<b>🔍 Wallet Analysis</b>",
@@ -129,7 +130,7 @@ def format_wallet_card(stats: WalletStats, price: float) -> str:
         f"<b>Activity Score:</b> <code>{stats.activity_score:.1f}/100</code>",
         f"<b>Casino Probability:</b> <code>{stats.casino_score:.1f}/100</code>",
         f"<b>Classification:</b> {badge} <b>{stats.classification}</b>",
-        f"<b>Key Signals:</b> <i>{stats.reasons}</i>",
+        f"<b>Key Signals:</b> <i>{safe_reasons}</i>",
         f"",
         f"<i>ETH Price: ${price:,.2f}</i>",
     ])
@@ -169,16 +170,21 @@ def get_wallet_keyboard(address: str, is_tracked: bool = False) -> InlineKeyboar
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handler for /start command."""
     user = update.effective_user
-    price = get_eth_price()
-    block_no = w3.eth.block_number
+    price = await asyncio.to_thread(get_eth_price)
+    try:
+        block_no = await asyncio.to_thread(lambda: get_w3().eth.block_number)
+        block_str = f"#{block_no:,}"
+    except Exception:
+        block_str = "Unavailable"
 
+    safe_name = html.escape(user.first_name or "there")
     text = (
-        f"👋 <b>Welcome, {user.first_name}!</b>\n\n"
+        f"👋 <b>Welcome, {safe_name}!</b>\n\n"
         f"🤖 <b>Wallet Activity & Casino Behavior Scanner</b>\n"
         f"Monitor Ethereum wallets, detect anomalous high-frequency casino/service "
         f"transfers, scan blocks for whales, and set transfer alerts.\n\n"
         f"⚡ <b>Network Status:</b>\n"
-        f"• <b>Latest Block:</b> <code>#{block_no:,}</code>\n"
+        f"• <b>Latest Block:</b> <code>{block_str}</code>\n"
         f"• <b>ETH Price:</b> <code>${price:,.2f}</code>\n\n"
         f"<b>Quick Actions:</b>\n"
         f"• Paste any <code>0x...</code> address to inspect immediately.\n"
@@ -236,6 +242,8 @@ async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def raw_address_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Automatically catches any 0x... address posted in chat."""
+    if not update.message or not update.message.text:
+        return
     match = ETH_ADDR_RE.search(update.message.text)
     if match:
         addr = match.group(1)
@@ -248,7 +256,7 @@ async def perform_scan(update: Update, raw_addr: str):
     status_msg = await update.effective_message.reply_html("⏳ <i>Querying Ethereum blockchain & heuristics...</i>")
 
     try:
-        norm_addr = checksum(w3, raw_addr)
+        norm_addr = Web3.to_checksum_address(raw_addr)
     except Exception:
         await status_msg.edit_text(
             "❌ <b>Invalid Ethereum address.</b> Please verify the address format.",
@@ -376,24 +384,25 @@ async def track_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     label = " ".join(context.args[1:]).strip() if len(context.args) > 1 else ""
 
     try:
-        norm_addr = checksum(w3, raw_addr)
+        norm_addr = Web3.to_checksum_address(raw_addr)
     except Exception:
         await update.message.reply_html("❌ <b>Invalid Ethereum address format.</b>")
         return
 
     try:
-        wei = w3.eth.get_balance(norm_addr)
-        bal_eth = float(w3.from_wei(wei, "ether"))
+        wei = await asyncio.to_thread(lambda: get_w3().eth.get_balance(norm_addr))
+        bal_eth = float(get_w3().from_wei(wei, "ether"))
     except Exception:
-        bal_eth = 0.0
+        bal_eth = None
 
     success = add_to_watchlist(user_id, norm_addr, label, bal_eth)
     if success:
-        lbl_text = f" as <b>{label}</b>" if label else ""
+        lbl_text = f" as <b>{html.escape(label)}</b>" if label else ""
+        bal_text = f"{bal_eth:,.4f} ETH" if bal_eth is not None else "Pending first sync"
         await update.message.reply_html(
             f"✅ <b>Wallet Tracked!</b>\n"
             f"Now monitoring <code>{norm_addr}</code>{lbl_text}.\n"
-            f"<b>Current Balance:</b> <code>{bal_eth:,.4f} ETH</code>\n"
+            f"<b>Current Balance:</b> <code>{bal_text}</code>\n"
             f"<i>You will receive an alert whenever this balance changes.</i>"
         )
     else:
@@ -407,8 +416,8 @@ async def untrack_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_html("⚠️ <b>Usage:</b> <code>/untrack 0x1234...</code>")
         return
 
-    raw_addr = context.args[0].strip()
-    success = remove_from_watchlist(user_id, raw_addr)
+    raw_addr = html.escape(context.args[0].strip())
+    success = remove_from_watchlist(user_id, context.args[0].strip())
     if success:
         await update.message.reply_html(f"🗑️ Removed <code>{raw_addr}</code> from your watchlist.")
     else:
@@ -454,18 +463,23 @@ async def watchlist_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def gas_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handler for /gas or /price."""
-    price = await asyncio.to_thread(get_eth_price)
-    block = await asyncio.to_thread(lambda: get_w3().eth.get_block("latest"))
-    base_fee_gwei = float(get_w3().from_wei(block.get("baseFeePerGas", 0), "gwei"))
-    ts = datetime.fromtimestamp(block.timestamp, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    try:
+        price = await asyncio.to_thread(get_eth_price)
+        block = await asyncio.to_thread(lambda: get_w3().eth.get_block("latest"))
+        base_fee_raw = block.get("baseFeePerGas") or 0
+        base_fee_gwei = float(get_w3().from_wei(base_fee_raw, "gwei"))
+        ts = datetime.fromtimestamp(block.timestamp, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-    text = (
-        f"⛽ <b>Ethereum Network & Gas Stats</b>\n\n"
-        f"• <b>ETH Price:</b> <code>${price:,.2f}</code>\n"
-        f"• <b>Current Block:</b> <code>#{block.number:,}</code>\n"
-        f"• <b>Base Gas Fee:</b> <code>{base_fee_gwei:.2f} Gwei</code>\n"
-        f"• <b>Block Timestamp:</b> {ts}\n"
-    )
+        text = (
+            f"⛽ <b>Ethereum Network & Gas Stats</b>\n\n"
+            f"• <b>ETH Price:</b> <code>${price:,.2f}</code>\n"
+            f"• <b>Current Block:</b> <code>#{block.number:,}</code>\n"
+            f"• <b>Base Gas Fee:</b> <code>{base_fee_gwei:.2f} Gwei</code>\n"
+            f"• <b>Block Timestamp:</b> {ts}\n"
+        )
+    except Exception as e:
+        logger.error(f"Gas command failed: {e}")
+        text = f"❌ <b>Network Error:</b> {html.escape(str(e))}"
 
     if update.callback_query:
         await update.callback_query.message.edit_text(text, parse_mode=constants.ParseMode.HTML)
@@ -544,7 +558,10 @@ async def monitor_tracked_wallets_job(context: ContextTypes.DEFAULT_TYPE):
                 if not sub.get("notifications_enabled", 1):
                     update_wallet_balance(sub["user_id"], c_addr, current_bal)
                     continue
-                prev_bal = sub["last_balance_eth"] or 0.0
+                prev_bal = sub["last_balance_eth"]
+                if prev_bal is None:
+                    update_wallet_balance(sub["user_id"], c_addr, current_bal)
+                    continue
                 min_change = sub.get("alert_min_eth_change", 0.001)
 
                 diff = current_bal - prev_bal
