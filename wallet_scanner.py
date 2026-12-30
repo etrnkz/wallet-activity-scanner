@@ -1,17 +1,5 @@
 #!/usr/bin/env python3
-"""
-Wallet Activity Scanner
------------------------
-Scans Ethereum transactions, ranks active wallets, estimates native balance,
-and classifies wallets using transparent behavioral heuristics.
-
-Features:
-- Block scanning & active wallet ranking
-- Single wallet inspection & behavioral scoring
-- Casino & high-activity heuristic classification
-- Live ETH/USD valuation via CoinGecko
-- Public RPC fallback support (Ethereum PublicNode, LlamaRPC, Cloudflare)
-"""
+"""Ethereum wallet activity scanner and behavioral classifier."""
 
 import argparse
 import csv
@@ -61,7 +49,6 @@ class WalletStats:
     classification: str = "OTHER ACTIVE"
     reasons: str = ""
     is_contract: bool = False
-    arkham_status: str = "NOT CHECKED"
 
 
 def get_web3_instance(rpc_url: Optional[str] = None) -> Web3:
@@ -129,7 +116,7 @@ def scan_blocks(
     for n, block_no in enumerate(range(start, end + 1), 1):
         try:
             block = w3.eth.get_block(block_no, full_transactions=True)
-        except Exception as exc:
+        except Exception:
             continue
 
         for tx in block.transactions:
@@ -188,7 +175,7 @@ def scan_blocks(
 
 
 def get_balances(w3: Web3, stats: Dict[str, WalletStats], price: float):
-    for i, item in enumerate(stats.values(), 1):
+    for item in stats.values():
         try:
             wei = w3.eth.get_balance(item.address)
             item.balance_eth = float(w3.from_wei(wei, "ether"))
@@ -275,14 +262,12 @@ def inspect_single_wallet(
 
     stats = WalletStats(address=c_addr)
 
-    # 1. Check code to see if contract
     try:
         code = w3.eth.get_code(c_addr)
         stats.is_contract = len(code) > 0
     except Exception:
         stats.is_contract = False
 
-    # 2. Balance
     try:
         wei = w3.eth.get_balance(c_addr)
         stats.balance_eth = float(w3.from_wei(wei, "ether"))
@@ -290,7 +275,6 @@ def inspect_single_wallet(
     except Exception:
         pass
 
-    # 3. Outbound tx count via nonce
     try:
         nonce = w3.eth.get_transaction_count(c_addr)
         stats.outbound = nonce
@@ -298,7 +282,6 @@ def inspect_single_wallet(
     except Exception:
         pass
 
-    # 4. Optional Etherscan enrichment if key available
     api_key = etherscan_api_key or os.getenv("ETHERSCAN_API_KEY")
     if api_key and api_key != "YOUR_KEY":
         try:
@@ -351,7 +334,6 @@ def inspect_single_wallet(
         except Exception:
             pass
 
-    # 5. Score wallet
     score_wallet(stats)
     return stats
 

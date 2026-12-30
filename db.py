@@ -1,8 +1,4 @@
-"""Database layer for Wallet Activity Scanner Telegram Bot.
-
-Stores user watchlists, tracked wallet addresses, and notification preferences.
-Uses Python's built-in sqlite3.
-"""
+"""SQLite storage for watchlists and alert preferences."""
 
 from contextlib import closing
 import os

@@ -1,20 +1,5 @@
 #!/usr/bin/env python3
-"""
-Wallet Activity Scanner Telegram Bot
-=====================================
-A high-performance Telegram bot for scanning, classifying, and monitoring
-Ethereum wallet activities, whale transactions, and potential casino/service addresses.
-
-Commands:
-    /start              - Welcome menu & dashboard
-    /help               - Guide and list of commands
-    /scan <address>     - Deep scan & classification for an Ethereum wallet
-    /hunt [blocks]      - Scan recent blocks for high-activity & casino candidates
-    /track <addr> [lbl] - Add wallet to background transfer monitor
-    /untrack <addr>     - Remove wallet from watchlist
-    /watchlist          - View your tracked wallets & balances
-    /gas, /price        - Live Ethereum network stats and gas
-"""
+"""Telegram bot for scanning, classifying, and monitoring Ethereum wallets."""
 
 import asyncio
 import csv as csv_mod
@@ -71,14 +56,12 @@ from wallet_scanner import (
 
 load_dotenv()
 
-# Setup logging
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
 
-# Lazy Web3 initialization (avoids blocking/crashing at import time)
 _w3 = None
 
 
@@ -96,13 +79,8 @@ class _LazyW3Proxy:
 
 w3 = _LazyW3Proxy()
 
-# Regex to detect Ethereum address in raw messages
 ETH_ADDR_RE = re.compile(r"\b(0x[a-fA-F0-9]{40})\b")
 
-
-# ──────────────────────────────────────────────────────────────
-# Helper Formatters
-# ──────────────────────────────────────────────────────────────
 
 def format_wallet_card(stats: WalletStats, price: float) -> str:
     """Format single wallet inspection card in HTML."""
@@ -162,10 +140,6 @@ def get_wallet_keyboard(address: str, is_tracked: bool = False) -> InlineKeyboar
     ]
     return InlineKeyboardMarkup(buttons)
 
-
-# ──────────────────────────────────────────────────────────────
-# Command Handlers
-# ──────────────────────────────────────────────────────────────
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handler for /start command."""
@@ -298,26 +272,17 @@ async def hunt_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     try:
-        latest = w3.eth.block_number
+        latest = await asyncio.to_thread(lambda: get_w3().eth.block_number)
         start = max(0, latest - num_blocks + 1)
-        price = get_eth_price()
-
-        def on_progress(current, total):
-            pass
-
-        stats_dict = await asyncio.to_thread(scan_blocks, w3, start, latest, num_blocks)
+        stats_dict = await asyncio.to_thread(scan_blocks, get_w3(), start, latest, num_blocks)
 
         if not stats_dict:
             await status_msg.edit_text("ℹ️ No transactions discovered in scanned blocks.")
             return
 
-        # Fetch balances and score
         await status_msg.edit_text(f"📊 <i>Discovered {len(stats_dict)} wallets. Calculating metrics & scores...</i>", parse_mode=constants.ParseMode.HTML)
 
-        # Filter to active wallets
-        active_stats = {a: s for a, s in stats_dict.items() if s.transactions >= 2}
-        if not active_stats:
-            active_stats = stats_dict
+        active_stats = {a: s for a, s in stats_dict.items() if s.transactions >= 2} or stats_dict
 
         for item in active_stats.values():
             score_wallet(item)
@@ -487,10 +452,6 @@ async def gas_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_html(text)
 
 
-# ──────────────────────────────────────────────────────────────
-# Callback Query Router
-# ──────────────────────────────────────────────────────────────
-
 async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle all inline keyboard button presses."""
     query = update.callback_query
@@ -511,33 +472,29 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         addr = data.split("track_")[1]
         user_id = query.from_user.id
         try:
-            wei = w3.eth.get_balance(checksum(w3, addr))
-            bal = float(w3.from_wei(wei, "ether"))
+            wei = await asyncio.to_thread(lambda: get_w3().eth.get_balance(checksum(get_w3(), addr)))
+            bal = float(get_w3().from_wei(wei, "ether"))
         except Exception:
-            bal = 0.0
+            bal = None
         add_to_watchlist(user_id, addr, "", bal)
         await query.message.edit_reply_markup(reply_markup=get_wallet_keyboard(addr, is_tracked=True))
-        await query.message.reply_html(f"⭐ Added <code>{addr}</code> to your watchlist!")
+        await query.message.reply_html(f"⭐ Added <code>{html.escape(addr)}</code> to your watchlist!")
     elif data.startswith("untrack_"):
         addr = data.split("untrack_")[1]
         user_id = query.from_user.id
         remove_from_watchlist(user_id, addr)
         await query.message.edit_reply_markup(reply_markup=get_wallet_keyboard(addr, is_tracked=False))
-        await query.message.reply_html(f"❌ Removed <code>{addr}</code> from your watchlist.")
+        await query.message.reply_html(f"❌ Removed <code>{html.escape(addr)}</code> from your watchlist.")
     elif data.startswith("scan_"):
         addr = data.split("scan_")[1]
-        price = get_eth_price()
-        stats = await asyncio.to_thread(inspect_single_wallet, w3, checksum(w3, addr), price)
+        price = await asyncio.to_thread(get_eth_price)
+        stats = await asyncio.to_thread(inspect_single_wallet, get_w3(), checksum(get_w3(), addr), price)
         user_id = query.from_user.id
         watchlist = get_user_watchlist(user_id)
         is_tracked = any(w["address"].lower() == addr.lower() for w in watchlist)
         card_html = format_wallet_card(stats, price)
         await query.message.edit_text(card_html, parse_mode=constants.ParseMode.HTML, reply_markup=get_wallet_keyboard(stats.address, is_tracked))
 
-
-# ──────────────────────────────────────────────────────────────
-# Periodic Background Monitor Job
-# ──────────────────────────────────────────────────────────────
 
 async def monitor_tracked_wallets_job(context: ContextTypes.DEFAULT_TYPE):
     """Background task executed every 60 seconds to detect balance shifts."""
@@ -595,50 +552,36 @@ async def monitor_tracked_wallets_job(context: ContextTypes.DEFAULT_TYPE):
             logger.warning(f"Error checking address {addr}: {e}")
 
 
-# ──────────────────────────────────────────────────────────────
-# Application Initialization
-# ──────────────────────────────────────────────────────────────
-
 def main():
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     if not token or token == "YOUR_TELEGRAM_BOT_TOKEN":
-        print("=" * 60)
-        print("⚠️  TELEGRAM_BOT_TOKEN is not configured!")
-        print("Please set TELEGRAM_BOT_TOKEN in your .env file.")
-        print("Example: TELEGRAM_BOT_TOKEN=123456789:ABCdefGHIjklMNOpqrsTUVwxyz")
-        print("=" * 60)
+        print("TELEGRAM_BOT_TOKEN is not set in .env")
         return
 
-    # Init SQLite DB
     init_db()
-
-    # Build Application
     app = Application.builder().token(token).build()
 
-    # Register handlers
-    app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(CommandHandler("scan", scan_command))
-    app.add_handler(CommandHandler("hunt", hunt_command))
-    app.add_handler(CommandHandler("track", track_command))
-    app.add_handler(CommandHandler("untrack", untrack_command))
-    app.add_handler(CommandHandler("watchlist", watchlist_command))
-    app.add_handler(CommandHandler("gas", gas_command))
-    app.add_handler(CommandHandler("price", gas_command))
+    for name, handler in (
+        ("start", start_command),
+        ("help", help_command),
+        ("scan", scan_command),
+        ("hunt", hunt_command),
+        ("track", track_command),
+        ("untrack", untrack_command),
+        ("watchlist", watchlist_command),
+        ("gas", gas_command),
+        ("price", gas_command),
+    ):
+        app.add_handler(CommandHandler(name, handler))
 
-    # Catch inline button interactions
     app.add_handler(CallbackQueryHandler(button_callback_handler))
-
-    # Catch raw 0x... address messages directly in chat
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, raw_address_handler))
 
-    # Schedule background wallet monitor job (runs every 60s)
     if app.job_queue:
         app.job_queue.run_repeating(monitor_tracked_wallets_job, interval=60, first=15)
-        logger.info("Background wallet monitoring job scheduled (60s interval).")
+        logger.info("Background wallet monitor scheduled (60s).")
 
-    print("\n[+] Wallet Activity Scanner Telegram Bot is running!")
-    print("[+] Press Ctrl+C to stop.")
+    print("Wallet Activity Scanner bot running. Press Ctrl+C to stop.")
     app.run_polling(drop_pending_updates=True)
 
 
