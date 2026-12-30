@@ -35,6 +35,18 @@ def test_score_wallet_other_active():
     assert item.reasons == "limited behavioral signals"
 
 
+def test_score_wallet_clamps_negative_inputs():
+    item = ws.WalletStats(address="0xneg", balance_eth=-10.0, transactions=-5, unique_counterparties=-3)
+    ws.score_wallet(item)
+    assert item.activity_score == 0.0
+
+
+def test_bot_imports_without_network():
+    import bot
+    card = bot.format_wallet_card(ws.WalletStats(address="0xabc", balance_eth=1.0), 3000.0)
+    assert "0xabc" in card
+
+
 def test_write_csv(tmp_path):
     out = tmp_path / "wallets.csv"
     row = ws.WalletStats(address="0x123", balance_eth=1.5, transactions=10)

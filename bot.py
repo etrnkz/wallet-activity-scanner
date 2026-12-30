@@ -18,13 +18,15 @@ Commands:
 """
 
 import asyncio
+import csv as csv_mod
+from dataclasses import asdict
+from datetime import datetime, timezone
+import html
 import io
 import logging
 import os
 import re
 import sys
-from datetime import datetime
-from typing import Optional
 
 # Ensure safe UTF-8 terminal printing on Windows
 if hasattr(sys.stdout, "reconfigure"):
@@ -59,13 +61,11 @@ from db import (
 )
 from wallet_scanner import (
     checksum,
-    get_block_range,
     get_eth_price,
     get_web3_instance,
     inspect_single_wallet,
     scan_blocks,
     score_wallet,
-    write_csv,
     WalletStats,
 )
 
@@ -78,8 +78,23 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Initialize Web3
-w3 = get_web3_instance()
+# Lazy Web3 initialization (avoids blocking/crashing at import time)
+_w3 = None
+
+
+def get_w3():
+    global _w3
+    if _w3 is None:
+        _w3 = get_web3_instance()
+    return _w3
+
+
+class _LazyW3Proxy:
+    def __getattr__(self, name):
+        return getattr(get_w3(), name)
+
+
+w3 = _LazyW3Proxy()
 
 # Regex to detect Ethereum address in raw messages
 ETH_ADDR_RE = re.compile(r"\b(0x[a-fA-F0-9]{40})\b")
@@ -235,12 +250,15 @@ async def perform_scan(update: Update, raw_addr: str):
     try:
         norm_addr = checksum(w3, raw_addr)
     except Exception:
-        await status_msg.edit_text("❌ <b>Invalid Ethereum address.</b> Please verify the address format.")
+        await status_msg.edit_text(
+            "❌ <b>Invalid Ethereum address.</b> Please verify the address format.",
+            parse_mode=constants.ParseMode.HTML,
+        )
         return
 
     try:
-        price = get_eth_price()
-        stats = await asyncio.to_thread(inspect_single_wallet, w3, norm_addr, price)
+        price = await asyncio.to_thread(get_eth_price)
+        stats = await asyncio.to_thread(inspect_single_wallet, get_w3(), norm_addr, price)
 
         watchlist = get_user_watchlist(user_id)
         is_tracked = any(w["address"].lower() == norm_addr.lower() for w in watchlist)
@@ -251,7 +269,10 @@ async def perform_scan(update: Update, raw_addr: str):
         await status_msg.edit_text(card_html, parse_mode=constants.ParseMode.HTML, reply_markup=reply_markup)
     except Exception as e:
         logger.error(f"Error scanning address {norm_addr}: {e}")
-        await status_msg.edit_text(f"❌ <b>Scan Error:</b> {str(e)}")
+        await status_msg.edit_text(
+            f"❌ <b>Scan Error:</b> {html.escape(str(e))}",
+            parse_mode=constants.ParseMode.HTML,
+        )
 
 
 async def hunt_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -320,12 +341,6 @@ async def hunt_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         # Generate CSV file in memory to send as document
         csv_buffer = io.StringIO()
-        write_csv(csv_buffer.name, sorted_rows)
-        # Re-encode in memory
-        csv_bytes = io.BytesIO()
-        # manual write
-        import csv as csv_mod
-        from dataclasses import asdict
         writer = csv_mod.DictWriter(csv_buffer, fieldnames=list(asdict(sorted_rows[0]).keys()))
         writer.writeheader()
         for r in sorted_rows:
@@ -342,7 +357,10 @@ async def hunt_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     except Exception as e:
         logger.error(f"Error in hunt command: {e}")
-        await status_msg.edit_text(f"❌ <b>Hunt failed:</b> {str(e)}")
+        await status_msg.edit_text(
+            f"❌ <b>Hunt failed:</b> {html.escape(str(e))}",
+            parse_mode=constants.ParseMode.HTML,
+        )
 
 
 async def track_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -417,7 +435,7 @@ async def watchlist_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = [f"📋 <b>Your Monitored Wallets ({len(wallets)})</b>\n"]
 
     for idx, w in enumerate(wallets, 1):
-        lbl = f" (<i>{w['label']}</i>)" if w["label"] else ""
+        lbl = f" (<i>{html.escape(w['label'])}</i>)" if w["label"] else ""
         bal = w["last_balance_eth"] or 0.0
         val_usd = bal * price
         lines.append(
@@ -436,16 +454,17 @@ async def watchlist_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def gas_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handler for /gas or /price."""
-    price = get_eth_price()
-    block = w3.eth.get_block("latest")
-    base_fee_gwei = float(w3.from_wei(block.get("baseFeePerGas", 0), "gwei"))
+    price = await asyncio.to_thread(get_eth_price)
+    block = await asyncio.to_thread(lambda: get_w3().eth.get_block("latest"))
+    base_fee_gwei = float(get_w3().from_wei(block.get("baseFeePerGas", 0), "gwei"))
+    ts = datetime.fromtimestamp(block.timestamp, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
     text = (
         f"⛽ <b>Ethereum Network & Gas Stats</b>\n\n"
         f"• <b>ETH Price:</b> <code>${price:,.2f}</code>\n"
         f"• <b>Current Block:</b> <code>#{block.number:,}</code>\n"
         f"• <b>Base Gas Fee:</b> <code>{base_fee_gwei:.2f} Gwei</code>\n"
-        f"• <b>Block Timestamp:</b> {datetime.fromtimestamp(block.timestamp).strftime('%Y-%m-%d %H:%M:%S UTC')}\n"
+        f"• <b>Block Timestamp:</b> {ts}\n"
     )
 
     if update.callback_query:
@@ -522,14 +541,17 @@ async def monitor_tracked_wallets_job(context: ContextTypes.DEFAULT_TYPE):
 
             subscribers = get_subscribers_for_address(c_addr)
             for sub in subscribers:
+                if not sub.get("notifications_enabled", 1):
+                    update_wallet_balance(sub["user_id"], c_addr, current_bal)
+                    continue
                 prev_bal = sub["last_balance_eth"] or 0.0
                 min_change = sub.get("alert_min_eth_change", 0.001)
 
                 diff = current_bal - prev_bal
-                if abs(diff) >= min_change and prev_bal != 0.0:
+                if abs(diff) >= min_change:
                     sign = "+" if diff > 0 else ""
                     usd_val = abs(diff) * price
-                    label_str = f" ({sub['label']})" if sub["label"] else ""
+                    label_str = f" ({html.escape(sub['label'])})" if sub["label"] else ""
 
                     alert_text = (
                         f"🚨 <b>Wallet Transfer Alert!</b>\n\n"

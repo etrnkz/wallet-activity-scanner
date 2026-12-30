@@ -17,8 +17,7 @@ import argparse
 import csv
 import os
 import sys
-import time
-from collections import Counter, defaultdict
+from collections import defaultdict
 from dataclasses import dataclass, asdict
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
@@ -196,16 +195,16 @@ def get_balances(w3: Web3, stats: Dict[str, WalletStats], price: float):
 
 
 def score_wallet(item: WalletStats):
-    """Activity score and Casino-like behavior heuristics."""
-    tx_points = min(30, item.transactions / 50)
-    cp_points = min(25, item.unique_counterparties / 20)
+    """Activity score (0-100) and Casino-like behavior heuristics (0-80)."""
+    tx_points = min(30, max(0.0, item.transactions) / 50)
+    cp_points = min(25, max(0.0, item.unique_counterparties) / 20)
     flow_points = min(
         25,
-        (item.inbound_volume_eth + item.outbound_volume_eth) / 10,
+        max(0.0, item.inbound_volume_eth + item.outbound_volume_eth) / 10,
     )
-    balance_points = min(20, item.balance_eth / 10)
+    balance_points = min(20, max(0.0, item.balance_eth) / 10)
     item.activity_score = round(
-        min(100, tx_points + cp_points + flow_points + balance_points), 2
+        max(0.0, min(100.0, tx_points + cp_points + flow_points + balance_points)), 2
     )
 
     score = 0.0
@@ -313,7 +312,7 @@ def inspect_single_wallet(
                 res = r.json()
                 if res.get("status") == "1" and isinstance(res.get("result"), list):
                     txs = res["result"]
-                    stats.transactions = len(txs)
+                    stats.transactions = max(stats.transactions, len(txs))
                     counterparties = set()
                     inb = 0
                     outb = 0

@@ -4,22 +4,24 @@ Stores user watchlists, tracked wallet addresses, and notification preferences.
 Uses Python's built-in sqlite3.
 """
 
-import sqlite3
+from contextlib import closing
 import os
-from typing import List, Dict, Optional, Tuple
+import sqlite3
+from typing import Dict, List
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "scanner_bot.db")
 
 
-def get_connection():
-    conn = sqlite3.connect(DB_PATH)
+def get_connection() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=10.0)
     conn.row_factory = sqlite3.Row
     return conn
 
 
-def init_db():
+def init_db() -> None:
     """Create database tables if they do not exist."""
-    with get_connection() as conn:
+    with closing(get_connection()) as conn:
+        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS watchlist (
@@ -47,9 +49,9 @@ def init_db():
 
 
 def add_to_watchlist(user_id: int, address: str, label: str = "", balance_eth: float = 0.0) -> bool:
-    """Add a wallet address to user's watchlist. Returns True if inserted, False if already exists."""
+    """Insert or update a wallet address in the user's watchlist."""
     norm_addr = address.lower()
-    with get_connection() as conn:
+    with closing(get_connection()) as conn:
         try:
             conn.execute(
                 """
@@ -63,14 +65,14 @@ def add_to_watchlist(user_id: int, address: str, label: str = "", balance_eth: f
             )
             conn.commit()
             return True
-        except Exception:
+        except sqlite3.Error:
             return False
 
 
 def remove_from_watchlist(user_id: int, address: str) -> bool:
     """Remove a wallet address from user's watchlist."""
     norm_addr = address.lower()
-    with get_connection() as conn:
+    with closing(get_connection()) as conn:
         cursor = conn.execute(
             "DELETE FROM watchlist WHERE user_id = ? AND address = ?",
             (user_id, norm_addr),
@@ -81,7 +83,7 @@ def remove_from_watchlist(user_id: int, address: str) -> bool:
 
 def get_user_watchlist(user_id: int) -> List[Dict]:
     """Get all wallets tracked by a user."""
-    with get_connection() as conn:
+    with closing(get_connection()) as conn:
         rows = conn.execute(
             "SELECT * FROM watchlist WHERE user_id = ? ORDER BY created_at DESC",
             (user_id,),
@@ -91,14 +93,14 @@ def get_user_watchlist(user_id: int) -> List[Dict]:
 
 def get_all_unique_tracked_addresses() -> List[str]:
     """Get list of unique addresses being monitored across all users."""
-    with get_connection() as conn:
+    with closing(get_connection()) as conn:
         rows = conn.execute("SELECT DISTINCT address FROM watchlist").fetchall()
         return [r["address"] for r in rows]
 
 
 def get_subscribers_for_address(address: str) -> List[Dict]:
     """Get all user subscriptions for an address."""
-    with get_connection() as conn:
+    with closing(get_connection()) as conn:
         rows = conn.execute(
             """
             SELECT w.*, COALESCE(s.notifications_enabled, 1) as notifications_enabled,
@@ -112,9 +114,9 @@ def get_subscribers_for_address(address: str) -> List[Dict]:
         return [dict(r) for r in rows]
 
 
-def update_wallet_balance(user_id: int, address: str, new_balance_eth: float):
+def update_wallet_balance(user_id: int, address: str, new_balance_eth: float) -> None:
     """Update last known balance for a watched wallet."""
-    with get_connection() as conn:
+    with closing(get_connection()) as conn:
         conn.execute(
             "UPDATE watchlist SET last_balance_eth = ? WHERE user_id = ? AND address = ?",
             (new_balance_eth, user_id, address.lower()),
