@@ -72,13 +72,6 @@ def get_w3():
     return _w3
 
 
-class _LazyW3Proxy:
-    def __getattr__(self, name):
-        return getattr(get_w3(), name)
-
-
-w3 = _LazyW3Proxy()
-
 ETH_ADDR_RE = re.compile(r"\b(0x[a-fA-F0-9]{40})\b")
 
 
@@ -405,7 +398,7 @@ async def watchlist_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_html(msg)
         return
 
-    price = get_eth_price()
+    price = await asyncio.to_thread(get_eth_price)
     lines = [f"📋 <b>Your Monitored Wallets ({len(wallets)})</b>\n"]
 
     for idx, w in enumerate(wallets, 1):
@@ -502,13 +495,14 @@ async def monitor_tracked_wallets_job(context: ContextTypes.DEFAULT_TYPE):
     if not unique_addrs:
         return
 
-    price = get_eth_price()
+    price = await asyncio.to_thread(get_eth_price)
+    w3_client = await asyncio.to_thread(get_w3)
 
     for addr in unique_addrs:
         try:
-            c_addr = checksum(w3, addr)
-            wei = w3.eth.get_balance(c_addr)
-            current_bal = float(w3.from_wei(wei, "ether"))
+            c_addr = checksum(w3_client, addr)
+            wei = await asyncio.to_thread(w3_client.eth.get_balance, c_addr)
+            current_bal = float(w3_client.from_wei(wei, "ether"))
 
             subscribers = get_subscribers_for_address(c_addr)
             for sub in subscribers:

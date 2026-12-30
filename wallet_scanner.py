@@ -2,12 +2,14 @@
 """Ethereum wallet activity scanner and behavioral classifier."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import math
 import os
 import sys
+import time
 from collections import defaultdict
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, fields
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 # Ensure safe UTF-8 terminal printing on Windows
@@ -23,6 +25,10 @@ from dotenv import load_dotenv
 load_dotenv()
 
 ZERO = "0x0000000000000000000000000000000000000000"
+
+_HTTP = requests.Session()
+_PRICE_CACHE: Tuple[float, float] = (0.0, 0.0)
+_PRICE_TTL = 60.0
 
 FALLBACK_RPCS = [
     "https://ethereum-rpc.publicnode.com",
@@ -77,17 +83,24 @@ def checksum(w3: Web3, address: str) -> str:
 
 
 def get_eth_price() -> float:
-    """Fetch real-time Ethereum price in USD from CoinGecko."""
+    """Fetch ETH/USD price from CoinGecko with a 60s in-memory cache."""
+    global _PRICE_CACHE
+    cached_price, cached_at = _PRICE_CACHE
+    now = time.monotonic()
+    if cached_price > 0 and (now - cached_at) < _PRICE_TTL:
+        return cached_price
     try:
-        r = requests.get(
+        r = _HTTP.get(
             "https://api.coingecko.com/api/v3/simple/price",
             params={"ids": "ethereum", "vs_currencies": "usd"},
             timeout=10,
         )
         r.raise_for_status()
-        return float(r.json()["ethereum"]["usd"])
+        price = float(r.json()["ethereum"]["usd"])
+        _PRICE_CACHE = (price, now)
+        return price
     except Exception:
-        return 0.0
+        return cached_price
 
 
 def get_block_range(w3: Web3, blocks: int) -> Tuple[int, int]:
@@ -107,6 +120,14 @@ def scan_blocks(
     """Collect ordinary ETH transfer activity from block transaction lists."""
     stats: Dict[str, WalletStats] = {}
     counterparties: Dict[str, Set[str]] = defaultdict(set)
+    addr_cache: Dict[str, str] = {}
+
+    def _norm(addr: str) -> str:
+        cached = addr_cache.get(addr)
+        if cached is None:
+            cached = checksum(w3, addr)
+            addr_cache[addr] = cached
+        return cached
 
     total = end - start + 1
     if total > max_blocks:
@@ -124,8 +145,8 @@ def scan_blocks(
             receiver = tx.get("to")
             if not raw_from or receiver is None:
                 continue
-            sender = checksum(w3, raw_from)
-            receiver = checksum(w3, receiver)
+            sender = _norm(raw_from)
+            receiver = _norm(receiver)
 
             if sender == ZERO or receiver == ZERO:
                 continue
@@ -174,14 +195,24 @@ def scan_blocks(
     return stats
 
 
-def get_balances(w3: Web3, stats: Dict[str, WalletStats], price: float):
-    for item in stats.values():
+def get_balances(w3: Web3, stats: Dict[str, WalletStats], price: float, max_workers: int = 8):
+    items = list(stats.values())
+    if not items:
+        return
+
+    def _fetch(item: WalletStats):
         try:
             wei = w3.eth.get_balance(item.address)
             item.balance_eth = float(w3.from_wei(wei, "ether"))
             item.balance_usd = item.balance_eth * price
         except Exception:
             pass
+
+    if len(items) == 1:
+        _fetch(items[0])
+        return
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
+        list(pool.map(_fetch, items))
 
 
 def _safe_nonneg(value: float) -> float:
@@ -298,12 +329,13 @@ def inspect_single_wallet(
                 "sort": "desc",
                 "apikey": api_key,
             }
-            r = requests.get(url, params=params, timeout=10)
+            r = _HTTP.get(url, params=params, timeout=10)
             if r.status_code == 200:
                 res = r.json()
                 if res.get("status") == "1" and isinstance(res.get("result"), list):
                     txs = res["result"]
                     stats.transactions = max(stats.transactions, len(txs))
+                    c_addr_lower = c_addr.lower()
                     counterparties = set()
                     inb = 0
                     outb = 0
@@ -315,12 +347,12 @@ def inspect_single_wallet(
                         to_addr = t.get("to", "").lower()
                         val = float(w3.from_wei(int(t.get("value") or 0), "ether"))
 
-                        if to_addr == c_addr.lower():
+                        if to_addr == c_addr_lower:
                             inb += 1
                             inb_vol += val
                             if from_addr:
                                 counterparties.add(from_addr)
-                        elif from_addr == c_addr.lower():
+                        elif from_addr == c_addr_lower:
                             outb += 1
                             outb_vol += val
                             if to_addr:
@@ -339,9 +371,9 @@ def inspect_single_wallet(
 
 
 def write_csv(path: str, rows: List[WalletStats]):
-    fields = list(asdict(rows[0]).keys()) if rows else list(WalletStats("x").__dict__.keys())
+    fieldnames = [f.name for f in fields(WalletStats)]
     with open(path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fields)
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for row in rows:
             writer.writerow(asdict(row))

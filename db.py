@@ -41,6 +41,9 @@ def init_db() -> None:
             );
             """
         )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_watchlist_address ON watchlist(address);"
+        )
         conn.commit()
 
 
